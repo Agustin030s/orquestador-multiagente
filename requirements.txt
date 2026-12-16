@@ -1,0 +1,42 @@
+# Python 3.12 (probado también con 3.13). Versiones verificadas en PyPI el 16/12/2026.
+# Instalar con: pip install -r requirements.txt
+
+# --- Núcleo ---
+# LangGraph: StateGraph, MessagesState, aristas condicionales, MemorySaver.
+langgraph>=1.2,<2
+langchain-core>=1.8,<2
+# langchain.agents.create_agent: la API vigente para el bucle ReAct
+# (reemplaza a langgraph.prebuilt.create_react_agent, deprecado desde LangGraph 1.0).
+langchain>=1.4,<2
+pydantic>=2.7,<3
+python-dotenv>=1.0,<2
+
+# --- LLM principal (Anthropic) ---
+langchain-anthropic>=1.7,<2
+
+# --- Vector DB y embeddings (Chroma + Voyage AI) ---
+chromadb>=1.5,<2
+langchain-chroma>=1.1,<2
+langchain-voyageai>=0.4,<0.5
+tokenizers>=0.20,<1          # voyageai 0.6 llama a Tokenizer.no_truncation(), que tokenizers 1.0 eliminó
+# Chunking por tokens (RecursiveCharacterTextSplitter.from_tiktoken_encoder)
+langchain-text-splitters>=1.1,<2
+tiktoken>=0.8,<1
+
+# --- Búsqueda externa (Tavily) ---
+# Paquete vigente: langchain-tavily (TavilySearch). TavilySearchResults de
+# langchain-community está deprecada. Sin TAVILY_API_KEY se usa la fuente simulada.
+langchain-tavily>=0.2.18,<0.3
+
+# --- Observabilidad (opcional: python main.py "..." --trace) ---
+arize-phoenix-otel>=0.17,<1
+openinference-instrumentation-langchain>=0.1.93,<0.2
+openinference-instrumentation-anthropic>=3.4,<4
+
+# --- Demo (notebook) ---
+jupyter>=1.1,<2
+nbconvert>=7.16,<8
+
+# Opcional: solo si LLM_PROVIDER=openai
+# El proyecto nunca depende de OpenAI: se importa de forma diferida en llm.py.
+# langchain-openai>=1.8,<2

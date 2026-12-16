@@ -1,0 +1,15 @@
+# Secretos
+.env
+
+# Entornos y cachés
+.venv/
+venv/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# Índice vectorial (se regenera con scripts/ingest.py)
+chroma_db/
+
+# Trazas de cada corrida (docs/ejemplo_traza.json SÍ se sube)
+docs/trazas/
