@@ -51,7 +51,7 @@ class Settings:
     chroma_dir: Path = field(default_factory=lambda: Path(_str("CHROMA_DIR", str(BASE_DIR / "chroma_db"))))
     collection_name: str = field(default_factory=lambda: _str("COLLECTION_NAME", "contratos_conectanet"))
 
-    # Límites que garantizan que el sistema TERMINA (ver supervisor.py).
+    # Límites que garantizan que el sistema TERMINA (ver agents/supervisor_agent.py).
     max_steps: int = field(default_factory=lambda: _int("MAX_STEPS", 12))
     max_revisions: int = field(default_factory=lambda: _int("MAX_REVISIONS", 2))
     recursion_limit: int = field(default_factory=lambda: _int("RECURSION_LIMIT", 25))
@@ -59,6 +59,9 @@ class Settings:
     max_agent_steps: int = field(default_factory=lambda: _int("MAX_AGENT_STEPS", 6))
     # Nota mínima (1 a 5) que el juez LLM exige en cada criterio para aprobar.
     min_judge_score: int = field(default_factory=lambda: _int("MIN_JUDGE_SCORE", 3))
+    # Grounding se exige más alto: en un análisis de contratos, un dato sin respaldo
+    # es peor que una redacción mejorable. Nunca queda por debajo de MIN_JUDGE_SCORE.
+    min_grounding_score: int = field(default_factory=lambda: _int("MIN_GROUNDING_SCORE", 4))
 
     @property
     def usa_tavily(self) -> bool:

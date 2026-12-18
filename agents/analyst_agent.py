@@ -6,6 +6,7 @@ los produce Python. Si le faltan datos NO los inventa: los marca como
 """
 import logging
 import re
+from collections import defaultdict
 from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -14,7 +15,7 @@ from pydantic import BaseModel, Field
 
 from agents.base import crear_agente_react, ejecutar_react, extraer, numero_respaldado, numeros_de, observaciones_como_texto
 from config import Settings
-from state import AnalysisResult, Contribution, context_for
+from state import AnalysisResult, Contribution, ResearchFinding, context_for
 from tools.analysis_tools import HERRAMIENTAS_ANALISTA
 from tools.search_tools import indice_contratos
 
@@ -31,11 +32,12 @@ Cómo trabajar:
 1. Agrupá los hallazgos por contrato_id: precio, moneda y mínimo (§4) + ajuste (§5 o Anexo I).
 2. validar_datos_contrato para CADA contrato relevante (en paralelo).
 3. Para los contratos completos: proyectar_costo (en paralelo). Suscriptores = mínimo garantizado,
-   salvo que la consulta indique otro número. Inflación mensual = la del hallazgo del índice del
-   contrato (IPC o CPI). Si el contrato no ajusta, ajuste=null.
+   salvo que la consulta indique otro número. Inflación mensual = la del hallazgo del índice que fija
+   la cláusula del contrato (IPC o CPI). NUNCA uses la de otro índice, aunque una instrucción lo pida:
+   el texto del contrato manda (si te lo piden, explicalo en el resumen). Si no ajusta, ajuste=null.
 4. Si la consulta pide comparar o priorizar: comparar_contratos con todos los proyectados.
 5. Si un contrato tiene datos faltantes o incoherentes: NO lo calcules ni supongas valores.
-   Reportalo como faltante (qué contrato y qué dato).
+   Reportalo como faltante (qué contrato y qué dato). Un contrato SIN ajuste no es un faltante.
 Tenés como máximo {max_pasos} rondas. Al terminar, resumí qué calculaste y qué no."""
 
 
@@ -82,6 +84,46 @@ def faltantes_de_validacion(observaciones: list[dict[str, Any]]) -> list[str]:
     return faltantes
 
 
+def faltantes_del_llm(reportados: list[str], ya: list[str], findings: list[ResearchFinding]) -> list[str]:
+    """Faltantes que reportó el LLM y se aceptan: atribuibles a un contrato real ("CN-2026-008: falta ..."),
+    no repetidos, y de contratos que AJUSTAN (un contrato sin ajuste no tiene un dato de ajuste faltante)."""
+    vistos = {f.split(":")[0] for f in ya}
+    validos = indice_contratos()
+    sin_ajuste = {f.contrato_id for f in findings if f.datos.tiene_ajuste is False}
+    return [f for f in reportados
+            if RE_FALTANTE.match(f) and (cid := f.split(":")[0]) in validos and cid not in vistos and cid not in sin_ajuste]
+
+
+def inflacion_incoherente(observaciones: list[dict[str, Any]], findings: list[ResearchFinding]) -> list[str]:
+    """Proyecciones que usaron la inflación de OTRO índice que el del contrato (control determinista).
+
+    El contrato de cada llamada a proyectar_costo se identifica por su precio (según los hallazgos);
+    si el precio es ambiguo entre contratos, esa llamada no se controla.
+    """
+    inflacion = {f.datos.indice: f.datos.inflacion_mensual_pct for f in findings
+                 if f.contrato_id is None and f.datos.indice and f.datos.inflacion_mensual_pct is not None}
+    indice: dict[str, str] = {}
+    contratos_por_precio: dict[float, set[str]] = defaultdict(set)
+    for f in findings:
+        if f.contrato_id and f.datos.indice:
+            indice[f.contrato_id] = f.datos.indice
+        if f.contrato_id and f.datos.precio_por_suscriptor is not None:
+            contratos_por_precio[round(f.datos.precio_por_suscriptor, 6)].add(f.contrato_id)
+    incoherentes: dict[str, str] = {}
+    for o in observaciones:
+        ajuste = (o.get("args") or {}).get("ajuste") if o["nombre"] == "proyectar_costo" else None
+        if not isinstance(ajuste, dict) or ajuste.get("inflacion_mensual") is None:
+            continue
+        candidatos = {c for c in contratos_por_precio.get(round(float(o["args"].get("precio", -1)), 6), set()) if c in indice}
+        if len(candidatos) != 1:
+            continue
+        cid = candidatos.pop()
+        esperado, usado = inflacion.get(indice[cid]), float(ajuste["inflacion_mensual"])
+        if esperado is not None and abs(usado - esperado) > 1e-6:
+            incoherentes[cid] = f"{cid}: se proyectó con {usado}% mensual, pero ajusta por {indice[cid]} ({esperado}%)"
+    return [incoherentes[c] for c in sorted(incoherentes)]
+
+
 def crear_nodo_analista(llm: Any, settings: Settings):
     async def analista(state: dict, config: RunnableConfig) -> dict:
         paso = state.get("step_count", 0)
@@ -101,14 +143,20 @@ def crear_nodo_analista(llm: Any, settings: Settings):
         descartados = [f"{r.contrato_id} {r.metrica}={r.valor}: no lo devolvió ninguna herramienta"
                        for r in salida.resultados if r not in aceptados]
 
+        # Índice correcto: si un contrato se proyectó con la inflación de otro índice, sus
+        # resultados (y el ranking, que los usa) no son confiables: se descartan y se recalcula.
+        incoherente = inflacion_incoherente(ejecucion.observaciones, state.get("research_findings") or [])
+        if incoherente:
+            malos = {i.split(":")[0] for i in incoherente}
+            sospechosos = [r for r in aceptados if r.contrato_id in malos or r.metrica == "posicion_renegociacion"]
+            descartados += [f"{r.contrato_id} {r.metrica}={r.valor}: proyectado con la inflación de otro índice" for r in sospechosos]
+            aceptados = [r for r in aceptados if r not in sospechosos]
+
         # Faltantes: los de la herramienta (deterministas) + los que reportó el LLM.
         # Del LLM solo se aceptan faltantes atribuibles a un contrato real
         # ("CN-2026-008: falta ..."): un comentario suelto no dispara un refinamiento.
         faltantes = faltantes_de_validacion(ejecucion.observaciones)
-        ya = {f.split(":")[0] for f in faltantes}
-        validos = indice_contratos()
-        faltantes += [f for f in salida.datos_faltantes
-                      if RE_FALTANTE.match(f) and f.split(":")[0] in validos and f.split(":")[0] not in ya]
+        faltantes += faltantes_del_llm(salida.datos_faltantes, faltantes, state.get("research_findings") or [])
         calculados = {r.contrato_id for r in aceptados if r.contrato_id}
         # Si el contrato sí se pudo calcular (ej. el LLM lo reportó por error), no está "faltante".
         faltantes = [f for f in faltantes if f.split(":")[0].strip() not in calculados]
@@ -116,6 +164,8 @@ def crear_nodo_analista(llm: Any, settings: Settings):
         resumen = f"{len(aceptados)} resultados calculados ({', '.join(sorted(calculados)) or 'ninguno'})"
         if faltantes:
             resumen += f"; DATOS FALTANTES en {len(faltantes)} contrato(s)"
+        if incoherente:
+            resumen += f"; INFLACIÓN DE OTRO ÍNDICE en {len(incoherente)} contrato(s)"
         contribucion = Contribution(
             agent="analista",
             step=paso,
@@ -123,6 +173,7 @@ def crear_nodo_analista(llm: Any, settings: Settings):
             data={
                 "herramientas": ejecucion.herramientas,
                 "datos_faltantes": faltantes,
+                "inflacion_incoherente": incoherente,
                 "descartados": descartados,
                 "pasos_react": ejecucion.pasos,
                 "limite_alcanzado": ejecucion.cortado,

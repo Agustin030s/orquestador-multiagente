@@ -24,7 +24,7 @@ from langgraph.errors import GraphRecursionError
 from config import DOCS_DIR, TRAZAS_DIR, Settings, get_settings
 from llm import LLMs, describir_error
 from state import estado_inicial
-from validation import answer_id
+from agents.validator_agent import answer_id
 
 logger = logging.getLogger("orquestador")
 

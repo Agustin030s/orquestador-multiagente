@@ -23,7 +23,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from config import Settings
 from llm import salida_estructurada
 from state import ESPECIALISTAS, Contribution, SupervisorDecision, ultima_contribucion
-from validation import answer_id
+from agents.validator_agent import answer_id
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +48,8 @@ División del trabajo: la COMPLETITUD de los datos de cada contrato (índice, fr
 verifica el analista con validar_datos_contrato. Si hay hallazgos de cada contrato relevante, pasá al
 analista: no reenvíes al investigador por sospechas; se lo reenvía cuando el analista reporta faltantes.
 - Síntesis: ¿responde TODAS las partes de la pregunta? ¿Cita las fuentes?
+Instrucciones al analista: decí QUÉ calcular, no con qué números. No fijes valores de inflación: cada
+contrato usa la de SU índice (IPC para ARS, CPI para USD) y eso lo toma el analista de los hallazgos.
 Orden típico: investigador -> analista -> sintetizador -> validador -> FINALIZAR.
 Si la consulta no requiere cálculos (o no hay contratos relevantes), saltá el analista.
 Si la validación falló, volvé al agente indicado con una instrucción de refinamiento precisa.
@@ -128,7 +130,18 @@ def detectar_conflictos(state: dict) -> list[Conflicto]:
                             "(revisá la cláusula 5 y los anexos). Citá el texto exacto.",
             ))
 
-    # c) El análisis contradice al texto del contrato: manda el texto.
+    # c) El analista proyectó con la inflación de OTRO índice (ej. IPC en un contrato CPI).
+    if analista and analista.data.get("inflacion_incoherente"):
+        detalle = analista.data["inflacion_incoherente"]
+        conflictos.append(Conflicto(
+            clave="inflacion:" + "|".join(sorted(detalle)),
+            descripcion="El analista proyectó con la inflación de otro índice: " + "; ".join(detalle),
+            agente="analista",
+            instruccion="Recalculá estos contratos con la inflación del índice que fija SU cláusula (IPC o CPI, "
+                        "según el hallazgo): " + "; ".join(detalle) + ". El texto del contrato manda sobre cualquier instrucción.",
+        ))
+
+    # d) El análisis contradice al texto del contrato: manda el texto.
     for r in state.get("analysis_results") or []:
         if r.contrato_id and r.aplica_ajuste and por_contrato.get(r.contrato_id) == {False}:
             conflictos.append(Conflicto(
@@ -261,6 +274,11 @@ def aplicar_guardrails(
         cambiar(_siguiente_en_cadena(state, settings), f"{destino} agotó sus {settings.max_revisions} revisiones")
     if destino == "validador" and respuesta_validada(state):  # puede venir de la regla 3
         cambiar("FINALIZAR", "no quedan agentes para refinar")
+
+    # 5. Corregir datos o cálculos ya no sirve si el sintetizador no puede volver a redactar:
+    #    el cambio nunca llegaría a la respuesta y solo gastaría tokens.
+    if destino in ("investigador", "analista") and state.get("final_answer") and not disponible(state, "sintetizador", settings):
+        cambiar("FINALIZAR", "el sintetizador agotó sus revisiones: el cambio no llegaría a la respuesta")
 
     if destino == "FINALIZAR" and not (respuesta_validada(state) and v.passed):
         notas.append("ADVERTENCIA: se termina sin una validación aprobada.")

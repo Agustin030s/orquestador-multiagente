@@ -83,7 +83,8 @@ def proyectar(precio: float, suscriptores: int, meses: int, ajuste: "AjusteInput
         "incremento_pct": round((con_ajuste / sin_ajuste - 1) * 100, 2) if sin_ajuste else 0.0,
         "precio_final": round(precios[-1], 4),
         "ajustes": [
-            {"mes": a["mes"], "ajuste_aplicado_pct": round(a["ajuste_aplicado_pct"], 2), "tope_aplicado": a["tope_aplicado"]}
+            # 4 decimales: con 2, un 1,2048 % se leía "1,2 %" y quien rehiciera la cuenta no llegaba al total.
+            {"mes": a["mes"], "ajuste_aplicado_pct": round(a["ajuste_aplicado_pct"], 4), "tope_aplicado": a["tope_aplicado"]}
             for a in ajustes
         ],
         "regla": "precio base en los primeros `frecuencia` meses; cada ajuste aplica al inicio del período siguiente",

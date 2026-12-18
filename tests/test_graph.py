@@ -17,6 +17,7 @@ from tests.fakes import (
     RESPUESTA_OK, FakeLLM, es_inicio, estructurado_base, responder_analista, responder_investigador, supervisor_guionado,
 )
 from langchain_core.messages import AIMessage
+from agents.validator_agent import JuicioLLM
 
 
 def llms_simulados(supervisor: FakeLLM, completo=lambda: True) -> LLMs:
@@ -108,6 +109,28 @@ class TestGrafo(unittest.IsolatedAsyncioTestCase):
         self.assertIn("sintetizador", self.especialistas(recorrido))  # se siguió con la cadena
         self.assertTrue(final["task_completed"])
         self.assertLessEqual(final["step_count"], 12)
+
+    async def test_juez_rechaza_por_grounding_y_se_refina(self):
+        estructurado = estructurado_base()
+        notas = iter([2, 5])  # primera respuesta: grounding 2; la corregida: 5
+
+        def juez(schema, entrada):
+            if schema is not JuicioLLM:
+                return estructurado(schema, entrada)
+            g = next(notas)
+            return JuicioLLM(completitud=5, grounding=g, coherencia=5, claridad=5,
+                             issues=[] if g == 5 else ["Afirmación sin respaldo"],
+                             agent_to_refine="ninguno" if g == 5 else "sintetizador", feedback="Quitá lo no respaldado.")
+
+        redacciones = iter([RESPUESTA_OK, RESPUESTA_OK + "\n\nTodos los valores salen de proyectar_costo."])
+        llms = llms_simulados(supervisor_guionado(["investigador", "analista", "sintetizador"]))
+        llms = dataclasses.replace(llms, juez=FakeLLM(estructurado=juez),
+                                   sintetizador=FakeLLM(responder=lambda m: AIMessage(content=next(redacciones))))
+        recorrido, final = await self.ejecutar(llms, self.settings(min_judge_score=3, min_grounding_score=4))
+        validaciones = [c for c in final["contributions"] if c.agent == "validador"]
+        self.assertIn("bajo umbral: grounding 2 < 4", validaciones[0].summary)
+        self.assertTrue(final["validation"].passed)
+        self.assertEqual(final["revision_counts"], {"sintetizador": 1})
 
     async def test_validacion_fallida_y_refinamiento_del_sintetizador(self):
         llms = llms_simulados(supervisor_guionado(["investigador", "analista", "sintetizador"]))

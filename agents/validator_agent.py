@@ -8,6 +8,8 @@ Dos capas:
    - formato de citas: [CN-2026-003 §5], [CN-2026-008 Anexo I] o [fuente: ...].
 2. Juez LLM (Haiku), solo si pasan las reglas: rúbrica de 1 a 5 en completitud,
    grounding, coherencia y claridad. No se gasta un LLM en algo ya rechazado.
+   Umbrales por criterio (umbrales_juez): grounding exige MIN_GROUNDING_SCORE (4),
+   el resto MIN_JUDGE_SCORE (3).
 
 Devuelve un ValidationReport con el agente a refinar y feedback accionable.
 El supervisor decide con ese reporte.
@@ -174,9 +176,36 @@ class JuicioLLM(BaseModel):
     feedback: str = Field(description="Qué corregir, concreto y accionable. Vacío si está bien.")
 
 
+CRITERIOS = ("completitud", "grounding", "coherencia", "claridad")
+
+
+def umbrales_juez(settings: Settings) -> dict[str, int]:
+    """Nota mínima por criterio. Grounding es el más exigente (nunca menor que el general)."""
+    umbrales = dict.fromkeys(CRITERIOS, settings.min_judge_score)
+    umbrales["grounding"] = max(settings.min_judge_score, settings.min_grounding_score)
+    return umbrales
+
+
+def criterios_bajo_umbral(scores: dict[str, int], umbrales: dict[str, int]) -> list[str]:
+    """Ej.: ["grounding 3 < 4"]. Vacío si todos los criterios alcanzan su umbral."""
+    return [f"{c} {scores[c]} < {umbrales[c]}" for c in CRITERIOS if c in scores and scores[c] < umbrales[c]]
+
+
 PROMPT_JUEZ = """Sos un revisor estricto. Evaluá la RESPUESTA a la CONSULTA usando SOLO los HALLAZGOS y
 RESULTADOS como verdad. Puntuá de 1 a 5 cada criterio (5 = excelente, 3 = aceptable, 1 = inaceptable):
 completitud, grounding, coherencia y claridad.
+Escala de GROUNDING (es el criterio que más pesa). Juzgá los HECHOS: números, fechas, períodos,
+índices, topes, frecuencias, cláusulas y fuentes.
+- 5: cada hecho aparece en un hallazgo o resultado.
+- 4: todos los hechos están respaldados; solo hay diferencias de forma (redondeo, formato, sinónimos).
+- 3: al menos un hecho NO está en los datos o los tergiversa (ej. otro período que el de la fuente,
+  un dato de un índice usado para otro, el mes de un ajuste que no figura en el resultado).
+- 1-2: hay datos inventados o que contradicen los hallazgos o resultados.
+Los RESULTADOS los calculó una herramienta con todos los decimales: son la VERDAD. No rehagas cuentas
+ni propongas otros valores; verificá que la respuesta los copie fielmente (salvo redondeo de forma).
+NO bajes grounding por razonamientos que se deducen directamente de los datos (ej. "sin tope, el
+ajuste no tiene límite"; "monedas distintas, se compara en %") ni por la estructura o el tono.
+Si grounding < 5, en issues copiá el hecho exacto sin respaldo y decí qué dato lo contradice o falta.
 - Si un dato no existe en los hallazgos (ej. un proveedor sin contrato), una respuesta que lo dice
   claramente es COMPLETA.
 - agent_to_refine: "investigador" si faltan datos de contratos, "analista" si faltan o están mal los
@@ -197,7 +226,7 @@ async def juzgar(llm: Any, settings: Settings, state: dict) -> JuicioLLM | None:
     except Exception as exc:  # noqa: BLE001 - el juez es una capa extra: si falla, deciden las reglas
         logger.warning("El juez LLM falló (%s); se valida solo con reglas.", type(exc).__name__)
         return None
-    for campo in ("completitud", "grounding", "coherencia", "claridad"):
+    for campo in CRITERIOS:
         setattr(juicio, campo, min(5, max(1, getattr(juicio, campo))))
     return juicio
 
@@ -210,11 +239,14 @@ def crear_nodo_validador(llm: Any, settings: Settings):
 
         juicio = None if problemas else await juzgar(llm, settings, state)
         scores: dict[str, int] = {}
+        umbrales = umbrales_juez(settings)
+        bajos: list[str] = []
         issues = [p for _, p in problemas]
         if juicio:
-            scores = {k: getattr(juicio, k) for k in ("completitud", "grounding", "coherencia", "claridad")}
-            if min(scores.values()) < settings.min_judge_score:
-                issues += juicio.issues or [f"El juez puntuó por debajo de {settings.min_judge_score}: {scores}"]
+            scores = {k: getattr(juicio, k) for k in CRITERIOS}
+            bajos = criterios_bajo_umbral(scores, umbrales)
+            if bajos:
+                issues += [f"Juez por debajo del umbral: {', '.join(bajos)}."] + juicio.issues
         passed = not issues
 
         agente = None
@@ -225,7 +257,7 @@ def crear_nodo_validador(llm: Any, settings: Settings):
                 feedback = "Corregí: " + " ".join(p for a, p in problemas if a == agente)
             else:
                 agente = juicio.agent_to_refine if juicio.agent_to_refine != "ninguno" else "sintetizador"
-                feedback = juicio.feedback or "; ".join(juicio.issues)
+                feedback = f"[{', '.join(bajos)}] " + (juicio.feedback or "; ".join(juicio.issues))
 
         reporte = ValidationReport(
             passed=passed, scores=scores, issues=issues, agent_to_refine=agente,
@@ -234,9 +266,15 @@ def crear_nodo_validador(llm: Any, settings: Settings):
         resumen = "APROBADA" if passed else f"RECHAZADA ({len(issues)} problema(s)) -> refinar: {agente}"
         if scores:
             resumen += f" | juez: {scores}"
+        if bajos:
+            resumen += f" | bajo umbral: {', '.join(bajos)}"
         contribucion = Contribution(
             agent="validador", step=paso, summary=resumen,
-            data={"reglas_deterministas": [p for _, p in problemas], "juez": juicio.model_dump() if juicio else None},
+            data={
+                "reglas_deterministas": [p for _, p in problemas],
+                "juez": juicio.model_dump() if juicio else None,
+                "umbrales": umbrales,
+            },
         )
         return {
             "validation": reporte,

@@ -22,8 +22,8 @@ from agents.synthesizer_agent import crear_nodo_sintetizador
 from config import Settings, get_settings
 from llm import LLMs
 from state import OrchestratorState
-from supervisor import crear_nodo_supervisor
-from validation import crear_nodo_validador
+from agents.supervisor_agent import crear_nodo_supervisor
+from agents.validator_agent import crear_nodo_validador
 
 Destino = Literal["investigador", "analista", "sintetizador", "validador", "__end__"]
 

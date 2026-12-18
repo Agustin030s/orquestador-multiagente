@@ -1,12 +1,16 @@
-"""Reglas deterministas del validador y guardrails del supervisor."""
+"""Reglas deterministas del validador, umbrales del juez y guardrails del supervisor."""
 import dataclasses
+import os
 import unittest
+from unittest import mock
 
 from config import Settings
 from state import Contribution, DatosClausula, ResearchFinding, SupervisorDecision, ValidationReport
-from supervisor import aplicar_guardrails, decision_forzada, detectar_conflictos
-from tests.fakes import RESPUESTA_OK, findings_cn001, resultados_cn001
-from validation import answer_id, interpretaciones, reglas_deterministas
+from agents.supervisor_agent import aplicar_guardrails, decision_forzada, detectar_conflictos
+from tests.fakes import RESPUESTA_OK, FakeLLM, findings_cn001, resultados_cn001
+from agents.validator_agent import (
+    JuicioLLM, answer_id, crear_nodo_validador, criterios_bajo_umbral, interpretaciones, reglas_deterministas, umbrales_juez,
+)
 
 
 def agentes(problemas):
@@ -69,6 +73,58 @@ class TestReglasDeterministas(unittest.TestCase):
         self.assertEqual(agentes(reglas_deterministas("  ", [], [])), {"sintetizador"})
 
 
+def juicio(grounding: int, otros: int = 5) -> JuicioLLM:
+    return JuicioLLM(completitud=otros, grounding=grounding, coherencia=otros, claridad=otros,
+                     issues=[] if grounding >= 4 else ["'ajusta desde el mes 1' no figura en los resultados"],
+                     agent_to_refine="ninguno" if grounding >= 4 else "sintetizador",
+                     feedback="" if grounding >= 4 else "Quitá la explicación del mes de inicio.")
+
+
+class TestUmbralesJuez(unittest.TestCase):
+    def test_grounding_exige_mas_que_el_resto(self):
+        u = umbrales_juez(dataclasses.replace(Settings(), min_judge_score=3, min_grounding_score=4))
+        self.assertEqual(u, {"completitud": 3, "grounding": 4, "coherencia": 3, "claridad": 3})
+
+    def test_grounding_nunca_menor_que_el_umbral_general(self):
+        u = umbrales_juez(dataclasses.replace(Settings(), min_judge_score=4, min_grounding_score=2))
+        self.assertEqual(u["grounding"], 4)
+
+    def test_configurable_desde_el_entorno(self):
+        with mock.patch.dict(os.environ, {"MIN_GROUNDING_SCORE": "5  # máximo"}):
+            self.assertEqual(Settings().min_grounding_score, 5)
+
+    def test_criterios_bajo_umbral(self):
+        u = {"completitud": 3, "grounding": 4, "coherencia": 3, "claridad": 3}
+        self.assertEqual(criterios_bajo_umbral({"completitud": 3, "grounding": 3, "coherencia": 4, "claridad": 3}, u), ["grounding 3 < 4"])
+        self.assertEqual(criterios_bajo_umbral({"completitud": 3, "grounding": 4, "coherencia": 3, "claridad": 3}, u), [])
+
+
+class TestNodoValidador(unittest.IsolatedAsyncioTestCase):
+    """El nodo completo con la respuesta correcta (pasa las reglas) y un juez simulado."""
+
+    async def validar(self, juez: JuicioLLM):
+        nodo = crear_nodo_validador(FakeLLM(estructurado=lambda schema, entrada: juez),
+                                    dataclasses.replace(Settings(), min_judge_score=3, min_grounding_score=4))
+        state = {"task": "¿Cuánto costará StreamVista?", "final_answer": RESPUESTA_OK, "step_count": 4,
+                 "research_findings": findings_cn001(), "analysis_results": resultados_cn001()}
+        return await nodo(state)
+
+    async def test_grounding_3_rechaza_aunque_el_resto_sea_5(self):
+        salida = await self.validar(juicio(grounding=3))
+        v = salida["validation"]
+        self.assertFalse(v.passed)
+        self.assertEqual(v.agent_to_refine, "sintetizador")
+        self.assertIn("grounding 3 < 4", v.issues[0])
+        self.assertIn("mes 1", " ".join(v.issues))  # el issue concreto del juez llega al feedback
+        self.assertIn("grounding 3 < 4", v.feedback)
+        self.assertEqual(salida["contributions"][0].data["umbrales"]["grounding"], 4)
+
+    async def test_grounding_4_aprueba(self):
+        v = (await self.validar(juicio(grounding=4, otros=3)))["validation"]
+        self.assertTrue(v.passed)
+        self.assertEqual(v.scores["grounding"], 4)
+
+
 class TestGuardrailsSupervisor(unittest.TestCase):
     settings = dataclasses.replace(Settings(), max_steps=12, max_revisions=2)
 
@@ -97,6 +153,16 @@ class TestGuardrailsSupervisor(unittest.TestCase):
     def test_busqueda_vacia_no_se_reintenta(self):
         state = {"contributions": [Contribution(agent="investigador", step=1, summary="nada", data={"sin_resultados": True})]}
         self.assertEqual(self.decidir("investigador", state), "sintetizador")
+
+    def test_no_refina_datos_si_el_sintetizador_no_puede_volver(self):
+        respuesta = "r"
+        state = {"final_answer": respuesta, "research_findings": findings_cn001(),
+                 "contributions": [Contribution(agent=a, step=i, summary="s") for i, a in enumerate(["investigador", "analista", "sintetizador"], 1)],
+                 "revision_counts": {"sintetizador": 2},
+                 "validation": ValidationReport(passed=False, agent_to_refine="analista", answer_id=answer_id(respuesta))}
+        self.assertEqual(self.decidir("analista", state), "FINALIZAR")
+        state["revision_counts"] = {"sintetizador": 1}  # si todavía puede redactar, el analista sí vuelve
+        self.assertEqual(self.decidir("analista", state), "analista")
 
     def test_paradas_duras(self):
         respuesta = "r"

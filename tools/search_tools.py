@@ -194,26 +194,65 @@ def _simulado(indice: str, motivo: str) -> dict[str, Any]:
     return ok(dato)
 
 
+RE_PORCENTAJE = re.compile(r"(-?\d{1,2}(?:[.,]\d{1,2})?)\s?%")
+MESES = ("enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre|"
+         "january|february|march|april|may|june|july|august|september|october|november|december")
+RE_FECHA = re.compile(rf"\d{{2}}/\d{{2}}/\d{{4}}|\d{{4}}-\d{{2}}(?:-\d{{2}})?|\b(?:{MESES}) (?:de )?\d{{4}}", re.I)
+PALABRAS_ULTIMO = ("último", "ultimo", "latest", "most recent")
+PALABRAS_MENSUAL = ("mensual", "monthly", "1-month", "m/m", "month")
+PALABRAS_ANUAL = ("interanual", "anual", "acumulad", "12 months", "12-month", "year-over", "annual", "y/y")
+
+
+def elegir_dato_inflacion(resultados: list[dict[str, Any]], anio: int) -> dict[str, Any] | None:
+    """Elige, de los resultados web, el porcentaje que mejor parece el ÚLTIMO dato MENSUAL.
+
+    Reglas simples y auditables (antes se tomaba el primer % de la página, y así
+    llegaban promedios del año o datos de 2022):
+    - solo páginas que mencionan el año actual o el anterior (descarta datos viejos);
+    - cada % se puntúa por su contexto: +2 si dice "último", +1 si dice "mensual",
+      -3 si dice "anual/interanual/acumulado"; se exige puntaje > 0;
+    - el período es la fecha más cercana al valor: antes ("Último dato (01/10/2026): 2,2 %")
+      o justo después ("2,2 % en octubre de 2026"); si no hay, published_date.
+    """
+    mejor: tuple[int, dict[str, Any]] | None = None
+    for r in resultados:
+        contenido = r.get("content", "")
+        if str(anio) not in contenido and str(anio - 1) not in contenido:
+            continue
+        for m in RE_PORCENTAJE.finditer(contenido):
+            valor = float(m.group(1).replace(",", "."))
+            if not -5 <= valor <= 30:
+                continue
+            antes = contenido[max(0, m.start() - 120): m.start()]
+            despues = contenido[m.end(): m.end() + 30]
+            ventana = (antes + despues).lower()
+            puntaje = (2 if any(p in antes.lower() for p in PALABRAS_ULTIMO) else 0) \
+                + (1 if any(p in ventana for p in PALABRAS_MENSUAL) else 0) \
+                - (3 if any(p in ventana for p in PALABRAS_ANUAL) else 0)
+            if puntaje > 0 and (mejor is None or puntaje > mejor[0]):
+                fecha = (RE_FECHA.findall(antes) or [None])[-1] or next(iter(RE_FECHA.findall(despues)), None)
+                mejor = (puntaje, {
+                    "valor_mensual_pct": valor,
+                    "periodo": fecha or r.get("published_date") or "no informado por la fuente",
+                    "fuente": r.get("title", "Tavily"), "url": r.get("url"),
+                    "fragmento": contenido[max(0, m.start() - 150): m.end() + 50],
+                })
+    return mejor[1] if mejor else None
+
+
 def _tavily(indice: str) -> dict[str, Any]:
     # langchain-tavily es el paquete vigente: `TavilySearchResults` de
     # langchain_community está deprecada en favor de `TavilySearch`.
     from langchain_tavily import TavilySearch
 
-    respuesta = TavilySearch(max_results=5, topic="general").invoke({"query": CONSULTA_TAVILY[indice]})
-    for r in respuesta.get("results", []):
-        # Primer porcentaje razonable para un dato MENSUAL (entre -5% y 30%).
-        for m in re.finditer(r"(-?\d{1,2}(?:[.,]\d{1,2})?)\s?%", r.get("content", "")):
-            valor = float(m.group(1).replace(",", "."))
-            if -5 <= valor <= 30:
-                logger.info("Inflación %s: fuente Tavily (%s)", indice, r.get("url"))
-                return ok({
-                    "indice": indice, "valor_mensual_pct": valor, "modo": "tavily",
-                    "periodo": r.get("published_date") or "no informado por la fuente",
-                    "fuente": r.get("title", "Tavily"), "url": r.get("url"),
-                    "fragmento": r.get("content", "")[max(0, m.start() - 150): m.end() + 50],
-                    "fecha_consulta": date.today().isoformat(),
-                })
-    return _simulado(indice, "Tavily no devolvió un porcentaje interpretable")
+    hoy = date.today()
+    respuesta = TavilySearch(max_results=5, topic="general", time_range="year").invoke(
+        {"query": f"{CONSULTA_TAVILY[indice]} {hoy.year}"})
+    dato = elegir_dato_inflacion(respuesta.get("results", []), hoy.year)
+    if dato is None:
+        return _simulado(indice, "Tavily no devolvió un dato mensual reciente e interpretable")
+    logger.info("Inflación %s: fuente Tavily (%s)", indice, dato["url"])
+    return ok({"indice": indice, "modo": "tavily", **dato, "fecha_consulta": hoy.isoformat()})
 
 
 @tool("buscar_indice_inflacion", args_schema=BuscarInflacionInput)

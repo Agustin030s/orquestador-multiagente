@@ -18,7 +18,7 @@ from agents.analyst_agent import SalidaAnalista
 from agents.research_agent import SalidaInvestigador
 from state import AnalysisResult, DatosClausula, ResearchFinding, SupervisorDecision
 from tools.analysis_tools import AjusteInput, proyectar
-from validation import JuicioLLM
+from agents.validator_agent import JuicioLLM
 
 _ids = itertools.count()
 
